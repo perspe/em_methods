@@ -278,7 +278,7 @@ def particle_swarm(
         pbest = state["pbest"]
         gfitness = state["gfitness"]
         pfitness = state["pfitness"]
-        logger.info(f"Loading saved state from iteration {iteration}...")
+        logger.warning(f"Loading saved state from iteration {iteration}...")
     # Run the first iteration
     if iteration == 1:
         func_input = {

@@ -14,6 +14,7 @@ from enum import Enum
 import pickle
 from dataclasses import dataclass
 from glob import glob
+import json
 
 # Get module logger
 # Using any logger (such as dev) that log into
@@ -76,6 +77,9 @@ class Job:
                 os.remove(file)
         if os.path.exists(self.LOGFILE) and log_file:
             os.remove(self.LOGFILE)
+
+    def __repr__(self) -> str:
+        return f"ID:{self.ID} | METHOD:{self.METHOD} | SOLVER: {self.SOLVER}"
 
 
 class LumericalError(Exception):
@@ -399,6 +403,17 @@ class RunLumerical(Process):
         self.func = func
         self.lum_kw = lumerical_kw
         self.kwargs = kwargs
+        logger.info(f"""
+--------------------------------------------------------------------
+Information Run Status:
+    Job Info: {self.job_info}
+    Properties: {json.dumps(self.properties, indent=4)}
+    Results: {json.dumps(self.get_results, indent=4)}
+    Data from Non-Simulation objects: {self.get_info}
+    Pre-Simulation Run Function: {self.func}
+    Lumerical Kwargs: {self.lum_kw}
+    Pre-Simulation Run Function args: {self.kwargs}
+""")
 
     def run(self):
         sim_data = {}
