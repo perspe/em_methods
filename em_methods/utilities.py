@@ -1,22 +1,26 @@
-from typing import Dict, List, Union, Tuple
-from scipy.interpolate import interp1d
-from scipy.integrate import cumulative_trapezoid, trapezoid
-from scipy.optimize import brentq
-import scipy.constants as scc
-import pandas as pd
-import os
-from pathlib import Path
-import numpy as np
-from em_methods import Units
-import matplotlib.pyplot as plt
-import matplotlib as mpl
-import numpy.typing as npt
+from abc import ABC, abstractmethod
+import datetime
 from itertools import product
-import shutil
-from em_methods.optimization.pso import particle_swarm
-#from em_methods.lumerical.fdtd import import_generation
-from em_methods.pv.diode import luqing_liu_diode
 import logging
+import os, re, tempfile
+from pathlib import Path
+import shutil
+from typing import Any, Dict, Iterator, List, Tuple, Union
+
+import h5py
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+import numpy as np
+import numpy.typing as npt
+import pandas as pd
+import scipy.constants as scc
+from scipy.integrate import cumulative_trapezoid, trapezoid
+from scipy.interpolate import interp1d
+from scipy.optimize import brentq
+
+from em_methods import Units
+from em_methods.optimization.pso import particle_swarm
+from em_methods.pv.diode import luqing_liu_diode
 
 # Get some module paths
 file_path = Path(os.path.abspath(__file__))
@@ -25,6 +29,595 @@ data_path = os.path.join(parent_path, "data")
 
 # Get module logger
 logger = logging.getLogger("sim")
+
+
+def planarize_dict(d: dict, parent_key: str = "", sep: str = ".") -> tuple[tuple[str, Any], ...]:
+    """
+    Flattens a nested dictionary into a tuple of (joined_key, leaf_value) pairs
+    Ready to be unpacked directly as `*planarize_dict(params)`
+    """
+    items = []
+    for k, v in d.items():
+        new_key = f"{parent_key}{sep}{k}" if parent_key else str(k)
+        if isinstance(v, dict) and v:
+            items.extend(planarize_dict(v, parent_key=new_key, sep=sep))
+        else:
+            items.append((new_key, v))
+    return tuple(items)
+
+
+class ArchiveNodeABC(ABC):
+    """
+    Abstract base class implementing shared group/dataset operations for both
+    the root SimulationArchive and any nested GroupView alias.
+    """
+
+    @property
+    @abstractmethod
+    def _filepath(self) -> str:
+        """Path to the underlying HDF5 file."""
+
+    @property
+    @abstractmethod
+    def _base_path(self) -> str:
+        """Normalized HDF5 path ('' for root, 'study/subgroup' for GroupView)."""
+
+    @property
+    @abstractmethod
+    def _root(self) -> "SimulationArchive":
+        """Reference to the root SimulationArchive instance."""
+
+    def _resolve(self, sub_path: str = "") -> str:
+        clean = sub_path.strip("/")
+        if clean in ("", "."):
+            return self._base_path
+        return f"{self._base_path}/{clean}" if self._base_path else clean
+
+    # --- Navigation & Inspection ---
+
+    @property
+    def keys(self) -> list[str]:
+        """Immediate child groups and datasets inside this node."""
+        with h5py.File(self._filepath, "r") as f:
+            grp = f if self._base_path == "" else f[self._base_path]
+            return list(grp.keys())
+
+    @property
+    def groups(self) -> list[str]:
+        """Immediate child groups inside this node"""
+        with h5py.File(self._filepath, "r") as f:
+            grp = f if self._base_path == "" else f[self._base_path]
+            return [k for k, v in grp.items() if isinstance(v, h5py.Group)]
+
+    @property
+    def studies(self) -> list[str]:
+        """Alias for self.groups: List all groups in this node"""
+        return self.groups
+
+    @property
+    def datasets(self) -> list[str]:
+        """Immediate child datasets inside this node."""
+        with h5py.File(self._filepath, "r") as f:
+            grp = f if self._base_path == "" else f[self._base_path]
+            return [k for k, v in grp.items() if isinstance(v, h5py.Dataset)]
+
+    def __getitem__(self, path: str):
+        """
+        - node['sub/group'] -> returns a GroupView alias
+        - node['sub/dataset'] -> returns the stored NumPy array/scalar
+        """
+        full_path = self._resolve(path)
+        with h5py.File(self._filepath, "r") as f:
+            if full_path == "":
+                return GroupView(self._root, "")
+            if full_path not in f:
+                raise KeyError(f"Path '/{full_path}' not found in '{self._filepath}'.")
+            obj = f[full_path]
+            if isinstance(obj, h5py.Dataset):
+                return obj[()]
+            return GroupView(self._root, full_path)
+
+    def __contains__(self, path: str) -> bool:
+        full_path = self._resolve(path)
+        with h5py.File(self._filepath, "r") as f:
+            return True if full_path == "" else (full_path in f)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.keys)
+
+    def __len__(self) -> int:
+        return len(self.keys)
+
+    # --- Group & Dataset Management ---
+
+    def group(
+        self,
+        sub_path: str,
+        *metadata: tuple[str, Any],
+        comment: str = "",
+        author: str = "",
+    ) -> "GroupView":
+        """Creates (or opens) a subgroup relative to this node and returns its GroupView alias."""
+        full_path = self._resolve(sub_path)
+        with h5py.File(self._filepath, "a") as f:
+            grp = f if full_path == "" else f.require_group(full_path)
+            self._stamp_created_time(grp)
+            self._add_metadata(grp, *metadata, ("comment", comment), ("author", author))
+        return GroupView(self._root, full_path)
+
+    def add_dataset(
+        self,
+        dataset_path: str,
+        data: np.ndarray,
+        *metadata: tuple[str, Any],
+        units: str = "",
+        comment: str = "",
+        compress: bool = True,
+    ):
+        """
+        Unified method to store a dataset at any relative depth.
+        Examples:
+          - study.add_dataset("currents", data, units="A")
+          - study.add_dataset("reflection/r_50nm", data, ("parameter_value", 50e-9), units="a.u.")
+          - archive.add_dataset("study_radius/reflection/r_50nm", data, units="a.u.")
+        """
+        full_target = self._resolve(dataset_path)
+        if "/" in full_target:
+            parent_path, name = full_target.rsplit("/", 1)
+        else:
+            parent_path, name = "", full_target
+
+        with h5py.File(self._filepath, "a") as f:
+            if parent_path == "":
+                grp = f
+            else:
+                is_new = parent_path not in f
+                grp = f.require_group(parent_path)
+                if is_new:
+                    self._stamp_created_time(grp)
+
+            self._write_dataset(
+                grp,
+                name,
+                data,
+                ("units", units),
+                ("comment", comment),
+                *metadata,
+                compress=compress,
+            )
+
+    def copy(
+        self,
+        src_path: str,
+        dst_path: str,
+        overwrite: bool = False,
+        dst_root: bool = False,
+    ) -> "GroupView | None":
+        """
+        Copies a group or dataset to a new location while preserving all nested
+        subgroups, datasets, compression, and attributes.
+        - dst_root=False (default): `dst_path` is resolved relative to this node.
+        - dst_root=True: `dst_path` is resolved from the archive root '/'.
+        """
+        full_src = self._resolve(src_path)
+        full_dst = dst_path.strip("/") if dst_root else self._resolve(dst_path)
+
+        if not full_src or full_src == full_dst:
+            raise ValueError(f"Invalid copy from '/{full_src}' to '/{full_dst}'.")
+
+        with h5py.File(self._filepath, "a") as f:
+            if full_src not in f:
+                raise KeyError(f"Source '/{full_src}' not found in '{self._filepath}'.")
+
+            # If dst_path ends with '/', place inside that target folder keeping original name
+            if dst_path.endswith("/"):
+                src_name = full_src.rsplit("/", 1)[-1]
+                full_dst = f"{full_dst}/{src_name}" if full_dst else src_name
+
+            if full_dst in f:
+                if not overwrite:
+                    raise FileExistsError(f"Destination '/{full_dst}' already exists (pass overwrite=True).")
+                del f[full_dst]
+
+            # Ensure parent destination group exists
+            if "/" in full_dst:
+                parent_dst = full_dst.rsplit("/", 1)[0]
+                if parent_dst not in f:
+                    grp = f.require_group(parent_dst)
+                    self._stamp_created_time(grp)
+
+            f.copy(full_src, full_dst)
+            if isinstance(f[full_dst], h5py.Group):
+                return GroupView(self._root, full_dst)
+            return None
+
+    def move(
+        self,
+        src_path: str,
+        dst_path: str,
+        overwrite: bool = False,
+        dst_root: bool = False,
+    ) -> "GroupView | None":
+        """
+        Moves (or renames) a group or dataset in-place using HDF5 link relinking
+        (zero data copying, preserves all nested data and attributes).
+        """
+        full_src = self._resolve(src_path)
+        full_dst = dst_path.strip("/") if dst_root else self._resolve(dst_path)
+
+        if not full_src or full_src == full_dst:
+            raise ValueError(f"Invalid move from '/{full_src}' to '/{full_dst}'.")
+        if full_dst.startswith(full_src + "/"):
+            raise ValueError(f"Cannot move '/{full_src}' inside itself ('/{full_dst}').")
+
+        with h5py.File(self._filepath, "a") as f:
+            if full_src not in f:
+                raise KeyError(f"Source '/{full_src}' not found in '{self._filepath}'.")
+
+            # Trailing '/' moves the item into the target folder keeping its original name
+            if dst_path.endswith("/"):
+                src_name = full_src.rsplit("/", 1)[-1]
+                full_dst = f"{full_dst}/{src_name}" if full_dst else src_name
+
+            if full_dst in f:
+                if not overwrite:
+                    raise FileExistsError(f"Destination '/{full_dst}' already exists (pass overwrite=True).")
+                del f[full_dst]
+
+            if "/" in full_dst:
+                parent_dst = full_dst.rsplit("/", 1)[0]
+                if parent_dst not in f:
+                    grp = f.require_group(parent_dst)
+                    self._stamp_created_time(grp)
+
+            f.move(full_src, full_dst)
+            if isinstance(f[full_dst], h5py.Group):
+                return GroupView(self._root, full_dst)
+            return None
+        
+    # --- Metadata & Deletion Management ---
+
+    def update_metadata(
+        self,
+        sub_path: str = "",
+        *metadata: tuple[str, Any],
+        overwrite: bool = True,
+        **new_attrs,
+    ):
+        """
+        Adds or updates attributes on this node (sub_path='') or a relative child path.
+        Accepts both ('key', value) tuples and keyword arguments.
+        """
+        full_path = self._resolve(sub_path)
+        with h5py.File(self._filepath, "a") as f:
+            target = f if full_path == "" else f.get(full_path)
+            if target is None:
+                raise KeyError(f"Path '/{full_path}' not found.")
+            all_items = list(metadata) + list(new_attrs.items())
+            self._add_metadata(target, *all_items, overwrite=overwrite)
+
+    def delete(self, sub_path: str = "") -> bool:
+        """
+        Deletes a dataset or subgroup relative to this node (or this node itself if sub_path='').
+        """
+        full_path = self._resolve(sub_path)
+        if full_path == "":
+            raise ValueError("Cannot delete the root archive '/' itself.")
+        with h5py.File(self._filepath, "a") as f:
+            if full_path in f:
+                del f[full_path]
+                return True
+            return False
+
+    def delete_attribute(self, attr_name: str, sub_path: str = "") -> bool:
+        """Deletes a metadata attribute from this node or a relative child path."""
+        full_path = self._resolve(sub_path)
+        with h5py.File(self._filepath, "a") as f:
+            target = f if full_path == "" else f.get(full_path)
+            if target is not None and attr_name in target.attrs:
+                del target.attrs[attr_name]
+                return True
+            return False
+
+    # --- Reading, Querying & Display ---
+
+    def iter_group(self, sub_path: str = "", with_attrs: bool = False) -> Iterator:
+        """
+        Yields (dataset_name, data_array) for every dataset in this node or a child group.
+        Set with_attrs=True to yield (dataset_name, data_array, attrs_dict).
+        """
+        full_path = self._resolve(sub_path)
+        with h5py.File(self._filepath, "r") as f:
+            target = f if full_path == "" else f.get(full_path)
+            if target is None or not isinstance(target, h5py.Group):
+                raise KeyError(f"Group '/{full_path}' not found.")
+            for name, obj in target.items():
+                if isinstance(obj, h5py.Dataset):
+                    if with_attrs:
+                        yield name, obj[()], dict(obj.attrs)
+                    else:
+                        yield name, obj[()]
+
+    def summary(self, sub_path: str = "") -> dict:
+        """Returns all stored attributes on this node or a relative child path."""
+        full_path = self._resolve(sub_path)
+        with h5py.File(self._filepath, "r") as f:
+            target = f if full_path == "" else f.get(full_path)
+            if target is None:
+                raise KeyError(f"Path '/{full_path}' not found.")
+            attrs = dict(target.attrs)
+            if isinstance(target, h5py.Dataset):
+                attrs["_shape"] = target.shape
+                attrs["_dtype"] = str(target.dtype)
+            return attrs
+
+    def get_attrs(
+        self,
+        keys: str | list[str] | tuple[str, ...] | None = None,
+        default=None,
+        sub_path: str = "",
+    ):
+        """
+        Extracts one or more metadata attributes as clean native Python types.
+        - keys="units" -> returns single value (or `default` if missing)
+        - keys=["units", "::model.R"] -> returns {key: clean_value}
+        - keys=None -> returns all attributes as a clean Python dict
+        """
+        def _to_python(val):
+            if isinstance(val, np.generic):
+                return val.item()
+            if isinstance(val, bytes):
+                return val.decode("utf-8", errors="replace")
+            if isinstance(val, np.ndarray):
+                return val.tolist()
+            return val
+
+        full_path = self._resolve(sub_path)
+        with h5py.File(self._filepath, "r") as f:
+            target = f if full_path == "" else f.get(full_path)
+            if target is None:
+                raise KeyError(f"Path '/{full_path}' not found in '{self._filepath}'.")
+
+            if isinstance(keys, str):
+                return _to_python(target.attrs[keys]) if keys in target.attrs else default
+
+            selected = target.attrs.keys() if keys is None else keys
+            return {
+                k: (_to_python(target.attrs[k]) if k in target.attrs else default)
+                for k in selected
+            }
+
+    def search(
+        self,
+        pattern: str,
+        search_paths: bool = True,
+        search_attr_keys: bool = True,
+        search_attr_values: bool = True,
+        target_type: str = "all",   # "all", "dataset", or "group"
+        ignore_case: bool = True,
+        relative: bool = True,
+    ) -> list[dict]:
+        """
+        Regex search scoped to this node and all its descendants.
+        - relative=True (default): returns paths relative to this node so results can be
+          passed directly back into `node[hit['path']]` or `node.delete(hit['path'])`.
+        - relative=False: returns full paths from the archive root '/'.
+        """
+        flags = re.IGNORECASE if ignore_case else 0
+        rx = re.compile(pattern, flags)
+        results = []
+
+        def _to_str(val) -> str:
+            if isinstance(val, np.generic):
+                val = val.item()
+            elif isinstance(val, bytes):
+                val = val.decode("utf-8", errors="replace")
+            return str(val)
+
+        def _check_node(rel_path: str, obj):
+            is_ds = isinstance(obj, h5py.Dataset)
+            if (target_type == "dataset" and not is_ds) or (target_type == "group" and is_ds):
+                return
+
+            clean_rel = "" if rel_path == "/" else rel_path.strip("/")
+            out_path = (clean_rel or ".") if relative else (self._resolve(clean_rel) or "/")
+            matches = []
+
+            if search_paths and rx.search(out_path):
+                matches.append(("path", out_path))
+
+            for k, v in obj.attrs.items():
+                if search_attr_keys and rx.search(k):
+                    matches.append(("attr_key", f"@{k}"))
+                if search_attr_values and rx.search(_to_str(v)):
+                    matches.append(("attr_value", f"@{k}={_to_str(v)}"))
+
+            if matches:
+                results.append({
+                    "path": out_path,
+                    "type": "dataset" if is_ds else "group",
+                    "matched_on": matches,
+                })
+
+        with h5py.File(self._filepath, "r") as f:
+            root_obj = f if self._base_path == "" else f[self._base_path]
+            _check_node("/", root_obj)
+            root_obj.visititems(_check_node)
+
+        return results
+    
+    def tree(
+        self,
+        sub_path: str = "",
+        max_depth: int | None = None,
+        show_attrs: bool = False,
+        max_attr_len: int = 100,
+    ) -> None:
+        """Prints a clean, readable tree of the hierarchy and metadata starting from this node."""
+        def _clean_val(val):
+            if isinstance(val, np.generic):
+                val = val.item()
+            elif isinstance(val, bytes):
+                val = val.decode("utf-8", errors="replace")
+            elif isinstance(val, np.ndarray):
+                return f"array(shape={val.shape}, dtype={val.dtype})"
+            if isinstance(val, float):
+                return f"{val:.4g}"
+            text = repr(val) if isinstance(val, str) else str(val)
+            return text if len(text) <= max_attr_len else text[: max_attr_len - 3] + "..."
+
+        def _print_attrs(attrs, prefix: str):
+            if not show_attrs or not attrs:
+                return
+            for k, v in attrs.items():
+                print(f"{prefix}@{k}: {_clean_val(v)}")
+
+        def _walk(group: h5py.Group, prefix: str = "", depth: int = 1):
+            keys = list(group.keys())
+            for i, key in enumerate(keys):
+                is_last = i == len(keys) - 1
+                connector = "└── " if is_last else "├── "
+                child_prefix = prefix + ("    " if is_last else "│   ")
+                obj = group[key]
+
+                if isinstance(obj, h5py.Group):
+                    print(f"{prefix}{connector}{key}/")
+                    _print_attrs(obj.attrs, child_prefix)
+                    if max_depth is not None and depth >= max_depth:
+                        if len(obj) > 0:
+                            print(f"{child_prefix}└── ... ({len(obj)} items)")
+                    else:
+                        _walk(obj, child_prefix, depth + 1)
+                else:
+                    shape_str = "scalar" if obj.shape == () else str(obj.shape)
+                    print(f"{prefix}{connector}{key}  [{shape_str}, {obj.dtype}]")
+                    _print_attrs(obj.attrs, child_prefix)
+
+        full_path = self._resolve(sub_path)
+        with h5py.File(self._filepath, "r") as f:
+            target = f if full_path == "" else f.get(full_path)
+            if target is None or not isinstance(target, h5py.Group):
+                raise KeyError(f"Group '/{full_path}' not found in '{self._filepath}'.")
+
+            base_name = os.path.basename(self._filepath)
+            header = base_name if full_path == "" else f"{base_name}/{full_path}"
+            print(f"Archive: {header}")
+            _print_attrs(target.attrs, "  ")
+            if target.keys() and (max_depth is None or max_depth > 0):
+                print("  │")
+                _walk(target, "  ", depth=1)
+
+    # --- Internal Helpers ---
+
+    def _write_dataset(self, group, name, data, *metadata, compress=False):
+        """Safely writes or replaces a dataset while attaching metadata."""
+        if name in group:
+            del group[name]
+        kwargs = (
+            {"compression": "gzip", "compression_opts": 4}
+            if compress and np.ndim(data) > 0
+            else {}
+        )
+        dset = group.create_dataset(name, data=np.asarray(data), **kwargs)
+        self._add_metadata(dset, *metadata)
+        return dset
+
+    @staticmethod
+    def _stamp_created_time(structure):
+        if "created_at" not in structure.attrs:
+            structure.attrs["created_at"] = datetime.datetime.now().isoformat(
+                timespec="seconds"
+            )
+
+    @staticmethod
+    def _add_metadata(structure, *metadata: tuple[str, Any], overwrite: bool = False):
+        for key, value in metadata:
+            if value is None or value == "":
+                continue
+            if overwrite or key not in structure.attrs:
+                structure.attrs[key] = value
+
+
+class GroupView(ArchiveNodeABC):
+    """Lightweight alias representing any study or nested group inside SimulationArchive."""
+
+    def __init__(self, archive: "SimulationArchive", path: str):
+        self._archive = archive
+        self._path = path.strip("/")
+
+    @property
+    def _filepath(self) -> str:
+        return self._archive.filepath
+
+    @property
+    def _base_path(self) -> str:
+        return self._path
+
+    @property
+    def _root(self) -> "SimulationArchive":
+        return self._archive
+
+    def __repr__(self) -> str:
+        return f"<GroupView '/{self._path}' ({self.keys})>"
+
+
+class SimulationArchive(ArchiveNodeABC):
+    """
+    Structure to archive data of multiple simulations/Sweeps/Optimizations.
+    Args:
+        filepath: name of the file to store or where data is stored
+        comment (For new files): Information regarding the file contents
+        author (For new files): Author of the data
+    """
+
+    def __init__(self, filepath: str, comment: str = "", author: str = ""):
+        self.filepath = filepath
+        with h5py.File(self.filepath, "a") as f:
+            self._stamp_created_time(f)
+            self._add_metadata(f, ("comment", comment), ("author", author))
+
+    @property
+    def _filepath(self) -> str:
+        return self.filepath
+
+    @property
+    def _base_path(self) -> str:
+        return ""
+
+    @property
+    def _root(self) -> "SimulationArchive":
+        return self
+
+    def init_study(
+        self,
+        study_name: str,
+        *metadata: tuple[str, Any],
+        comment: str = "",
+        author: str = "",
+    ) -> GroupView:
+        """Create an independent study folder and return its GroupView alias."""
+        return self.group(study_name, *metadata, comment=comment, author=author)
+
+    def repack(self):
+        """Reclaims unused disk space left behind after deleting large datasets."""
+        dir_name = os.path.dirname(os.path.abspath(self.filepath))
+        fd, temp_path = tempfile.mkstemp(dir=dir_name, suffix=".h5")
+        os.close(fd)
+
+        try:
+            with h5py.File(self.filepath, "r") as src, h5py.File(temp_path, "w") as dst:
+                for k, v in src.attrs.items():
+                    dst.attrs[k] = v
+                for key in src.keys():
+                    src.copy(key, dst)
+            shutil.move(temp_path, self.filepath)
+        except Exception:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+            raise
+
+    def __repr__(self) -> str:
+        return f"<SimulationArchive '{self.filepath}' studies={self.studies}>"
 
 
 def jsc_files(
@@ -58,10 +651,14 @@ def jsc_files(
     # Import spectrum and interpolate
     if "am1.5" in am_spectrum.lower():
         solar_spectrum = pd.read_csv(
-            os.path.join(data_path, "solar_data_am1.5.csv"), sep=" ", names=["WVL", "IRR"])
+            os.path.join(data_path, "solar_data_am1.5.csv"),
+            sep=" ",
+            names=["WVL", "IRR"],
+        )
     elif "am0" in am_spectrum.lower():
         solar_spectrum = pd.read_csv(
-            os.path.join(data_path, "solar_data_am0.csv"), sep=",", names=["WVL", "IRR"])
+            os.path.join(data_path, "solar_data_am0.csv"), sep=",", names=["WVL", "IRR"]
+        )
     int_spectrum = interp1d(solar_spectrum["WVL"], solar_spectrum["IRR"])
     # Dictionary for cumulative results
     jsc_sum: Dict = {}
@@ -192,9 +789,11 @@ def lambertian_thickness(
         ]
     )
 
+
 """ Functions for solar cell calculations """
 
-SOLAR_IRRADIANCE = 1000 # W/m2
+SOLAR_IRRADIANCE = 1000  # W/m2
+
 
 def iv_parameters(
     voltage: npt.ArrayLike,
@@ -355,6 +954,7 @@ def plot_IV(
     if show_plot:
         plt.show()
 
+
 def plot_IV_curves(
     v,
     j,
@@ -503,14 +1103,14 @@ def plot_IV_curves(
 def plot_IV_curves_v2(
     v,
     j,
-    color = {},
-    labels = {},
-    voc = {},
-    pce = {},
-    ff = {},
-    jsc = {},
-    y_max = 15,
-    x_max = 2,
+    color={},
+    labels={},
+    voc={},
+    pce={},
+    ff={},
+    jsc={},
+    y_max=15,
+    x_max=2,
     y_min=-1,
     label_vary=[],
     unit="",
@@ -547,13 +1147,13 @@ def plot_IV_curves_v2(
                 ff = {"ff_1":ff_1, "ff_2":ff_2, "ff_3": ff_3}
                 jsc = {"jsc_1":jsc_1, "jsc_2":jsc_2, "jsc_3":jsc_3}
     """
-    colors_matplotlib = plt.rcParams['axes.prop_cycle'].by_key()['color']
+    colors_matplotlib = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+
     def colorFader(c1, c2="#FFFFFF", mix=0):
         c1 = np.array(mpl.colors.to_rgb(c1))
         c2 = np.array(mpl.colors.to_rgb(c2))
         return mpl.colors.to_hex((1 - mix) * c1 + mix * c2)
 
-        
     fig, ax = plt.subplots()
     textstr_name = "$V_{oc}$ =\n$J_{sc}$ =\nFF  =\nPCE ="
     textstr_units = f"  V \n  mA/cm² \n  %\n  %"
@@ -568,29 +1168,30 @@ def plot_IV_curves_v2(
         jsc_key = f"jsc_{i}"
         pce_key = f"pce_{i}"
         ff_key = f"ff_{i}"
-        if color == {}: 
+        if color == {}:
             color[color_key] = colors_matplotlib[(i - 1) % len(colors_matplotlib)]
-            print("Hey",color[color_key])
+            print("Hey", color[color_key])
             erase_color = True
-        else: 
+        else:
             erase_color = False
         if voc == {} or ff == {} or pce == {} or jsc == {}:
-            print('heyyyy', type(v[v_key]))
+            print("heyyyy", type(v[v_key]))
             print(v[v_key])
             print(j[j_key])
-            pce[pce_key], ff[ff_key], voc[voc_key], jsc[jsc_key], _, _ = iv_parameters( np.array(v[v_key]), current_density = np.array(j[j_key]))
+            pce[pce_key], ff[ff_key], voc[voc_key], jsc[jsc_key], _, _ = iv_parameters(
+                np.array(v[v_key]), current_density=np.array(j[j_key])
+            )
             erase_iv = True
-        else: 
+        else:
             erase_iv = False
         if labels == {}:
             labels[label_key] = ""
-            legend = 'no'
+            legend = "no"
             erase_label = True
         else:
-            erase_label = False 
+            erase_label = False
 
-
-        if isinstance(voc[voc_key], (list, tuple, np.ndarray)): #UNTESTED
+        if isinstance(voc[voc_key], (list, tuple, np.ndarray)):  # UNTESTED
             vary_true = vary_true + 1
             for z in range(0, len(voc[voc_key])):
                 plt.plot(
@@ -634,10 +1235,10 @@ def plot_IV_curves_v2(
             color=color[color_key],
         )
         if erase_color:
-            color = {} 
-        if erase_iv: 
+            color = {}
+        if erase_iv:
             voc, jsc, pce, ff = {}, {}, {}, {}
-        if erase_label: 
+        if erase_label:
             labels = {}
     x_position = x_position + 0.20
     plt.text(
@@ -780,14 +1381,13 @@ def band_plotting(
 
 
 def plot_generation_3d(
-        path: str,
-        gen_file: str,
-        save_fig: bool = False,
-        figsize: Tuple[float, float] = (7, 7),
-        transparent: bool = True,
-        fontsize:int = 18,
-        ):
-    
+    path: str,
+    gen_file: str,
+    save_fig: bool = False,
+    figsize: Tuple[float, float] = (7, 7),
+    transparent: bool = True,
+    fontsize: int = 18,
+):
     """
     Plots a 3D visualization of the generation rate data from a given file.
     Args:
@@ -798,39 +1398,41 @@ def plot_generation_3d(
         transparent : bool, optional - Whether the figure background should be transparent. Default is True.
         fontsize : int, optional - Font size for axis labels and title. Default is 18.
     """
-    
+
     # Load generation data
     generation_name = os.path.join(path, gen_file)
     gen_data, x, y, z = _import_generation(generation_name)
-    
+
     # Create 3D meshgrid for plotting
-    X, Y, Z = np.meshgrid(x, y, z, indexing='ij')
-    
+    X, Y, Z = np.meshgrid(x, y, z, indexing="ij")
+
     # Flatten arrays for scatter plotting
     X_flat = X.flatten()
     Y_flat = Y.flatten()
     Z_flat = Z.flatten()
     G_flat = gen_data.flatten()
-    
+
     # Create figure
     fig = plt.figure(figsize=figsize)
-    ax = fig.add_subplot(111, projection='3d')
+    ax = fig.add_subplot(111, projection="3d")
     if transparent:
         fig.patch.set_alpha(0)  # transparent background
-        ax.set_facecolor((1, 1, 1, 0))  #subplot background is also transparent
-     
+        ax.set_facecolor((1, 1, 1, 0))  # subplot background is also transparent
+
     plt.rcParams["svg.fonttype"] = "none"
-    plt.rcParams['figure.autolayout'] = True
-    plt.rcParams.update({'font.size': fontsize})
+    plt.rcParams["figure.autolayout"] = True
+    plt.rcParams.update({"font.size": fontsize})
     plt.rcParams["font.family"] = "Arial"
 
-    scatter = ax.scatter(X_flat*1e9, Y_flat*1e9, Z_flat*1e9, c=G_flat, cmap='viridis', marker='o')
-    ax.set_xlabel('X Coordinate [nm]')
-    ax.set_ylabel('Y Coordinate [nm]')
-    ax.set_zlabel('Z Coordinate [nm]')
-    ax.set_title('3D Generation Rate Visualization')
+    scatter = ax.scatter(
+        X_flat * 1e9, Y_flat * 1e9, Z_flat * 1e9, c=G_flat, cmap="viridis", marker="o"
+    )
+    ax.set_xlabel("X Coordinate [nm]")
+    ax.set_ylabel("Y Coordinate [nm]")
+    ax.set_zlabel("Z Coordinate [nm]")
+    ax.set_title("3D Generation Rate Visualization")
     cbar = plt.colorbar(scatter, ax=ax, shrink=0.5, aspect=5)
-    cbar.set_label('Generation Rate')
+    cbar.set_label("Generation Rate")
     if save_fig:
         plt.savefig(os.path.join(path, str(gen_file) + "plot.png"))
 
@@ -873,7 +1475,8 @@ def plot_generation_3d(
 #     Jsc = -current_density[0]
 #     return abs(FF), abs(PCE), abs(Jsc), abs(Voc)
 
-#2Terminal IV curve
+
+# 2Terminal IV curve
 def fom_func(voc_temp, voltage, charge_current, diode_func_current):
     """
     Define the figure of merit for determining the eta of the IV curve.
@@ -882,15 +1485,16 @@ def fom_func(voc_temp, voltage, charge_current, diode_func_current):
         charge_current: (array) current of IV curve in mA/cm2 (positive)
         diode_func_current: (array) current of IV curve in mA/cm2 (positive) from diode model
     Returns:
-        Absolute difference between charge and diode current 
+        Absolute difference between charge and diode current
     """
     voltage_linspace = np.linspace(0, voc_temp, 500)
-    charge_current_interp = np.interp(voltage_linspace,voltage, charge_current)
+    charge_current_interp = np.interp(voltage_linspace, voltage, charge_current)
     diode_func_current_interp = np.interp(voltage_linspace, voltage, diode_func_current)
-    dif  = sum(abs(charge_current_interp - diode_func_current_interp)) 
+    dif = sum(abs(charge_current_interp - diode_func_current_interp))
     return dif
 
-def calc_jmpp(voltage_charge,current_density_charge): 
+
+def calc_jmpp(voltage_charge, current_density_charge):
     """
     Calculates the maximum power point current density from the simulated IV curve
     Args:
@@ -900,49 +1504,58 @@ def calc_jmpp(voltage_charge,current_density_charge):
         Maximum power point current density, jmpp (float)
     """
     vals_v = np.linspace(min(voltage_charge), max(voltage_charge), 100)
-    new_j = np.interp(vals_v, voltage_charge, current_density_charge) #current_density should be negative
-    if new_j[0]>0: 
-        new_j = np.array(new_j)*-1
-    P = [vals_v[x] * abs(new_j[x]) for x in range(len(vals_v)) if new_j[x] < 0 ]
+    new_j = np.interp(
+        vals_v, voltage_charge, current_density_charge
+    )  # current_density should be negative
+    if new_j[0] > 0:
+        new_j = np.array(new_j) * -1
+    P = [vals_v[x] * abs(new_j[x]) for x in range(len(vals_v)) if new_j[x] < 0]
     jmpp = new_j[P.index(max(P))]
     return jmpp
 
-def calc_R(voc_temp,voltage_charge,current_density_charge):
+
+def calc_R(voc_temp, voltage_charge, current_density_charge):
     """
     Calculates the series and shunt resistances of the simulated IV curve, trhough the deriviative
     Args:
-        voc_temp: (float) voc volatge from simulated IV curve 
-        voltage_charge: (array) voltage array of IV curve 
-        current_density_charge: (array) current of IV curve in mA/cm2 (negative) 
+        voc_temp: (float) voc volatge from simulated IV curve
+        voltage_charge: (array) voltage array of IV curve
+        current_density_charge: (array) current of IV curve in mA/cm2 (negative)
     Returns:
         Shunt and Series resistance (float)
     """
-    #closest_index = (np.abs(voltage_charge - voc_temp)).argmin()
-    
-    #dV_dJ = np.gradient(voltage_charge ,current_density_charge)
-    
-    
+    # closest_index = (np.abs(voltage_charge - voc_temp)).argmin()
+
+    # dV_dJ = np.gradient(voltage_charge ,current_density_charge)
+
     near_sc_index = (np.abs(voltage_charge - 0)).argmin()  # Closest index to V = 0
-    voltage_charge_temp = voltage_charge[:near_sc_index+5]
-    current_density_charge_temp = current_density_charge[:near_sc_index+5]
-    rsh_derivative = abs(np.gradient(voltage_charge_temp ,current_density_charge_temp)).mean() 
-    
-    #rsh_derivative = abs(dV_dJ[near_sc_index])
+    voltage_charge_temp = voltage_charge[: near_sc_index + 5]
+    current_density_charge_temp = current_density_charge[: near_sc_index + 5]
+    rsh_derivative = abs(
+        np.gradient(voltage_charge_temp, current_density_charge_temp)
+    ).mean()
 
+    # rsh_derivative = abs(dV_dJ[near_sc_index])
 
-    near_voc_index = (np.abs(voltage_charge - voc_temp)).argmin()  # Closest index to Voc
-    voltage_charge_temp = voltage_charge[near_voc_index-5:near_voc_index]
-    current_density_charge_temp = current_density_charge[near_voc_index-5:near_voc_index]
-    rs_derivative = abs(np.gradient(voltage_charge_temp ,current_density_charge_temp)).mean()
-    
-    
-    #rs_derivative = abs(dV_dJ[near_voc_index])
-    
+    near_voc_index = (
+        np.abs(voltage_charge - voc_temp)
+    ).argmin()  # Closest index to Voc
+    voltage_charge_temp = voltage_charge[near_voc_index - 5 : near_voc_index]
+    current_density_charge_temp = current_density_charge[
+        near_voc_index - 5 : near_voc_index
+    ]
+    rs_derivative = abs(
+        np.gradient(voltage_charge_temp, current_density_charge_temp)
+    ).mean()
+
+    # rs_derivative = abs(dV_dJ[near_voc_index])
+
     return rsh_derivative, rs_derivative
 
-def pso_func( eta_pso, path,  active_region_list, voltage_charge, current_density_charge):
+
+def pso_func(eta_pso, path, active_region_list, voltage_charge, current_density_charge):
     """
-    Evaluates the Figure of Merit matrix for a photovoltaic device simulation based on 
+    Evaluates the Figure of Merit matrix for a photovoltaic device simulation based on
     the given PSO (Particle Swarm Optimization) parameter values and IV curve characteristics.
 
     Args:
@@ -957,24 +1570,33 @@ def pso_func( eta_pso, path,  active_region_list, voltage_charge, current_densit
     """
     FoM_matrix = []
     generator = list(enumerate(zip(eta_pso)))
-    pce_temp, ff_temp, voc_temp, jsc_temp, _, _ =  iv_parameters(voltage_charge, current_density = current_density_charge)
-    jmpp_temp = calc_jmpp(voltage_charge,current_density_charge)
-    rsh_derivative, rs_derivative =  calc_R(voc_temp,voltage_charge,current_density_charge)
+    pce_temp, ff_temp, voc_temp, jsc_temp, _, _ = iv_parameters(
+        voltage_charge, current_density=current_density_charge
+    )
+    jmpp_temp = calc_jmpp(voltage_charge, current_density_charge)
+    rsh_derivative, rs_derivative = calc_R(
+        voc_temp, voltage_charge, current_density_charge
+    )
 
     for index, (eta_pso) in generator:
         diode_func_current = luqing_liu_diode(
-            voltage = voltage_charge,
-            jsc = -jsc_temp,
-            jmpp =  -jmpp_temp,
-            voc = voc_temp,
-            rs = rs_derivative,
-            rsh = rsh_derivative,
-            eta = eta_pso[0],
-            temp = 300,
-            n_cells =1,
+            voltage=voltage_charge,
+            jsc=-jsc_temp,
+            jmpp=-jmpp_temp,
+            voc=voc_temp,
+            rs=rs_derivative,
+            rsh=rsh_derivative,
+            eta=eta_pso[0],
+            temp=300,
+            n_cells=1,
+        )
+        FoM_matrix.append(
+            fom_func(
+                voc_temp, voltage_charge, -current_density_charge, diode_func_current
             )
-        FoM_matrix.append(fom_func(voc_temp, voltage_charge, -current_density_charge, diode_func_current))
+        )
     return FoM_matrix
+
 
 def run_pso(folder, active_region_list, param_dict, voltage, current):
     """
@@ -997,20 +1619,34 @@ def run_pso(folder, active_region_list, param_dict, voltage, current):
         - Creates a subdirectory for each active region within the base folder to save results.
         - Moves the PSO progress plot (`pso_update_res.png`) to the respective subdirectory.
     """
-    best_FoM, best_param,best_param_particle, best_FoM_iter  =[], [], [], [] 
+    best_FoM, best_param, best_param_particle, best_FoM_iter = [], [], [], []
     for i, arl in enumerate(active_region_list):
         voltage_charge = voltage[i]
         current_density_charge = current[i]
-        newpath = os.path.join(folder,arl.SCName)
+        newpath = os.path.join(folder, arl.SCName)
         if not os.path.exists(newpath):
             os.makedirs(newpath)
-        best_FoM_temp, best_param_temp, best_param_particle_temp, best_FoM_iter_temp = particle_swarm(pso_func, param_dict[i],  
-            particles = 30, iterations = (40, 40, True), export = True, maximize = False, basepath = newpath,
-           **{"path":folder, "active_region_list": arl, "voltage_charge": voltage_charge, "current_density_charge": current_density_charge})
+        best_FoM_temp, best_param_temp, best_param_particle_temp, best_FoM_iter_temp = (
+            particle_swarm(
+                pso_func,
+                param_dict[i],
+                particles=30,
+                iterations=(40, 40, True),
+                export=True,
+                maximize=False,
+                basepath=newpath,
+                **{
+                    "path": folder,
+                    "active_region_list": arl,
+                    "voltage_charge": voltage_charge,
+                    "current_density_charge": current_density_charge,
+                },
+            )
+        )
         code_direct = os.getcwd()
         src_folder = code_direct if os.path.samefile(code_direct, folder) else folder
-        src_path = os.path.join(code_direct, "pso_update_res.png" )
-        dst_path = os.path.join(newpath, "pso_update_res.png" )
+        src_path = os.path.join(code_direct, "pso_update_res.png")
+        dst_path = os.path.join(newpath, "pso_update_res.png")
         shutil.move(src_path, dst_path)
         best_FoM.append(best_FoM_temp)
         best_param.append(best_param_temp)
@@ -1018,7 +1654,8 @@ def run_pso(folder, active_region_list, param_dict, voltage, current):
         best_FoM_iter.append(best_FoM_iter_temp)
     return best_FoM, best_param, best_param_particle, best_FoM_iter
 
-def plot_2T(folder, active_region_list,  param_dict):
+
+def plot_2T(folder, active_region_list, param_dict):
     """
     Generates a 2-terminal IV curve by combining data from individual subcell simulations and running optimization routines.
 
@@ -1042,20 +1679,28 @@ def plot_2T(folder, active_region_list,  param_dict):
         Si = SimInfo("solar_generation_Si","G_Si.mat", "Si", "AZO", "interlayer")
         region= [Perovskite, Si]
         voltage, current_density = plot_2T("C:\Downloads\simulation_results", region, param_dict)
-    """    
-    
-    pce, ff, voc, jsc, jmpp, rsh_derivative, rs_derivative  = [],[],[],[],[],[],[]
+    """
+
+    pce, ff, voc, jsc, jmpp, rsh_derivative, rs_derivative = [], [], [], [], [], [], []
     voltage_charge_iv_curve = [0]
     voltage = []
     current_density = []
-    for _, arl in enumerate(active_region_list): 
-        voltage_charge = pd.read_csv(os.path.join(folder, f"{arl.SCName}_IV_curve.csv"), delimiter='\t')["Voltage"]
+    for _, arl in enumerate(active_region_list):
+        voltage_charge = pd.read_csv(
+            os.path.join(folder, f"{arl.SCName}_IV_curve.csv"), delimiter="\t"
+        )["Voltage"]
         if np.array(voltage_charge)[-1] > np.array(voltage_charge_iv_curve)[-1]:
             voltage_charge_iv_curve = voltage_charge
-        current_density_charge = pd.read_csv(os.path.join(folder, f"{arl.SCName}_IV_curve.csv"), delimiter='\t')["Current_Density"]
-        pce_temp, ff_temp, voc_temp, jsc_temp, _, _ =  iv_parameters(voltage_charge, current_density = current_density_charge)
-        jmpp_temp = calc_jmpp(voltage_charge,current_density_charge)
-        rsh_derivative_temp, rs_derivative_temp =  calc_R(voc_temp,voltage_charge,current_density_charge)    
+        current_density_charge = pd.read_csv(
+            os.path.join(folder, f"{arl.SCName}_IV_curve.csv"), delimiter="\t"
+        )["Current_Density"]
+        pce_temp, ff_temp, voc_temp, jsc_temp, _, _ = iv_parameters(
+            voltage_charge, current_density=current_density_charge
+        )
+        jmpp_temp = calc_jmpp(voltage_charge, current_density_charge)
+        rsh_derivative_temp, rs_derivative_temp = calc_R(
+            voc_temp, voltage_charge, current_density_charge
+        )
         pce.append(pce_temp)
         ff.append(ff_temp)
         voc.append(voc_temp)
@@ -1065,67 +1710,81 @@ def plot_2T(folder, active_region_list,  param_dict):
         rs_derivative.append(rs_derivative_temp)
         voltage.append(voltage_charge)
         current_density.append(current_density_charge)
-    best_FoM, best_param, best_param_particle, best_FoM_iter = run_pso(folder, active_region_list, param_dict, voltage, current_density)
-    
+    best_FoM, best_param, best_param_particle, best_FoM_iter = run_pso(
+        folder, active_region_list, param_dict, voltage, current_density
+    )
+
     for i, arl in enumerate(active_region_list):
         diode_func_current_temp = luqing_liu_diode(
-            voltage = voltage[i],
-            jsc = -jsc[i],
-            jmpp =  -jmpp[i],
-            voc = voc[i],
-            rs = rs_derivative[i],
-            rsh = rsh_derivative[i],
-            eta = best_param[i],
-            temp = 300,
-            n_cells =1,
-            )
-        df = pd.DataFrame({"Current_Density": diode_func_current_temp, "Voltage": voltage[i]})
+            voltage=voltage[i],
+            jsc=-jsc[i],
+            jmpp=-jmpp[i],
+            voc=voc[i],
+            rs=rs_derivative[i],
+            rsh=rsh_derivative[i],
+            eta=best_param[i],
+            temp=300,
+            n_cells=1,
+        )
+        df = pd.DataFrame(
+            {"Current_Density": diode_func_current_temp, "Voltage": voltage[i]}
+        )
         csv_path = os.path.join(folder, f"{arl.SCName}_diode_fit_IV_curve.csv")
-        df.to_csv(csv_path, sep = '\t', index = False)
-        
+        df.to_csv(csv_path, sep="\t", index=False)
+
     diode_func_current = luqing_liu_diode(
-            voltage = np.array(voltage_charge_iv_curve)*2,
-            jsc = min(abs(np.array(jsc))),
-            jmpp =  min(jmpp),
-            voc = sum(voc),
-            rs = sum(rs_derivative),
-            rsh = min(rsh_derivative),
-            eta = sum(best_param),
-            temp = 300,
-            n_cells =1,
-            )
-    v_tandem = np.array(voltage_charge_iv_curve)*2
+        voltage=np.array(voltage_charge_iv_curve) * 2,
+        jsc=min(abs(np.array(jsc))),
+        jmpp=min(jmpp),
+        voc=sum(voc),
+        rs=sum(rs_derivative),
+        rsh=min(rsh_derivative),
+        eta=sum(best_param),
+        temp=300,
+        n_cells=1,
+    )
+    v_tandem = np.array(voltage_charge_iv_curve) * 2
     j_tandem = diode_func_current
-    df = pd.DataFrame({"Current_Density": j_tandem, "Voltage": v_tandem })
+    df = pd.DataFrame({"Current_Density": j_tandem, "Voltage": v_tandem})
     csv_path = os.path.join(folder, "2T_IV_curve.csv")
-    df.to_csv(csv_path, sep = '\t', index = False)
+    df.to_csv(csv_path, sep="\t", index=False)
     return v_tandem, j_tandem, voltage, current_density
 
-def plot_4T(folder,active_region_list):
+
+def plot_4T(folder, active_region_list):
     voltage_charge_iv_curve = 0
     voltage = []
-    current_density = []    
-    voc=  []
-    for i, arl in enumerate(active_region_list): 
-        voltage.append(pd.read_csv(os.path.join(folder, f"{arl.SCName}_IV_curve.csv"), delimiter='\t')["Voltage"])
+    current_density = []
+    voc = []
+    for i, arl in enumerate(active_region_list):
+        voltage.append(
+            pd.read_csv(
+                os.path.join(folder, f"{arl.SCName}_IV_curve.csv"), delimiter="\t"
+            )["Voltage"]
+        )
         if np.array(voltage[i])[-1] > np.array(voltage_charge_iv_curve):
             voltage_charge_iv_curve = np.array(voltage[i])[-1]
-        current_density.append(pd.read_csv(os.path.join(folder, f"{arl.SCName}_IV_curve.csv"), delimiter='\t')["Current_Density"])
-        pce_temp, ff_temp, voc_temp, jsc_temp, _, _ =  iv_parameters(voltage[i], current_density = current_density[i])
+        current_density.append(
+            pd.read_csv(
+                os.path.join(folder, f"{arl.SCName}_IV_curve.csv"), delimiter="\t"
+            )["Current_Density"]
+        )
+        pce_temp, ff_temp, voc_temp, jsc_temp, _, _ = iv_parameters(
+            voltage[i], current_density=current_density[i]
+        )
         voc.append(voc_temp)
-    for i, _ in enumerate(active_region_list):     
+    for i, _ in enumerate(active_region_list):
         new_voltage = np.linspace(min(voltage[i]), voltage_charge_iv_curve, 2001)
         current_density[i] = np.interp(new_voltage, voltage[i], current_density[i])
         voltage[i] = new_voltage
-    smallest_voc_material = voc.index(min(voc)) 
-    j_tandem =  sum(np.array(current_density))
+    smallest_voc_material = voc.index(min(voc))
+    j_tandem = sum(np.array(current_density))
     v_tandem = voltage[smallest_voc_material]
-    #pce_tandem, ff_tandem, voc_tandem, jsc_tandem, _, _ = iv_curve([], voltage[smallest_voc_material], 1, 1, "am", current_density = j_tandem)
-    df = pd.DataFrame({"Current_Density": j_tandem, "Voltage": v_tandem })
+    # pce_tandem, ff_tandem, voc_tandem, jsc_tandem, _, _ = iv_curve([], voltage[smallest_voc_material], 1, 1, "am", current_density = j_tandem)
+    df = pd.DataFrame({"Current_Density": j_tandem, "Voltage": v_tandem})
     csv_path = os.path.join(folder, "4T_IV_curve.csv")
-    df.to_csv(csv_path, sep = '\t', index = False)
+    df.to_csv(csv_path, sep="\t", index=False)
     return v_tandem, j_tandem, voltage, current_density
-
 
 
 """
